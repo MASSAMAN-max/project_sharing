@@ -1,4 +1,17 @@
 // =====================================================================
+// 【診断版】所要時間の計測ログ付き /api/data
+// -----------------------------------------------------------------------
+// 「受信者だけ、案件が表示できない（通信に時間がかかっています…）」原因の切り分け用。
+// 通常版からの変更点は次の3つだけ（返す内容・認証の動作は同じ）。
+//   1. 各処理の所要時間を、Vercelのログに「[診断]」付きで出力する
+//   2. GAS呼び出し2か所に20秒のタイムアウトを付ける
+//      （どちらが詰まったかを特定するため。超えた場合は504を返す）
+//   3. タイムアウト時の専用エラー応答を追加
+// ログには、所要時間・ステータスのみを出力する（トークン・メール・LINEuserIdは出さない）。
+// 原因が分かったら、通常版（元のdata.js）に戻すか、必要な部分だけ残すこと。
+// =====================================================================
+
+// =====================================================================
 // /api/data
 // -----------------------------------------------------------------------
 // 案件詳細データを取得するための中継API。
@@ -62,6 +75,28 @@ const LINE_VERIFY_URL = "https://api.line.me/oauth2/v2.1/verify";
 const VERIFY_TIMEOUT_MS = 8000;
 
 const INVALID_LOGIN_MESSAGE = "ログイン情報が無効か、有効期限が切れています。ページを開き直してください。";
+
+// 【診断用】GAS呼び出しのタイムアウト（ミリ秒）。画面側の30秒より短くして、
+// 「どのGASで詰まったか」をVercelのログで判別できるようにしている。
+const GAS_TIMEOUT_MS = 20000;
+
+// 【診断用】経過時間をログに出す（label：処理名、startedAt：基準時刻）
+function logTiming_(label, startedAt, extra) {
+  console.log(`[診断] ${label}: ${Date.now() - startedAt}ms${extra ? " / " + extra : ""}`);
+}
+
+// 【診断用】fetchに、タイムアウトと所要時間ログを付けたもの。
+// 戻り値は通常のfetchと同じPromise（ログは別の流れで出すため、呼び出し側の処理は変わらない）。
+// ログに出す時間は「応答ヘッダーを受け取るまで」の時間。
+function timedFetch_(label, url, options) {
+  const startedAt = Date.now();
+  const promise = fetch(url, { ...options, signal: AbortSignal.timeout(GAS_TIMEOUT_MS) });
+  promise.then(
+    response => logTiming_(label, startedAt, `status=${response.status}`),
+    err => logTiming_(label, startedAt, `失敗=${err.name}`)
+  );
+  return promise;
+}
 
 // ステータスコード付きのエラーを作る（handler末尾のcatchで、そのまま応答に使う）
 function createHttpError(message, status) {
@@ -170,6 +205,7 @@ export default async function handler(req, res) {
   const SHARE_API_SECRET = process.env.SHARE_API_SECRET;
   const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
   const LINE_LOGIN_CHANNEL_ID = process.env.LINE_LOGIN_CHANNEL_ID;
+  const t0 = Date.now(); // 【診断用】このリクエストの開始時刻
 
   if (!token) {
     return res.status(400).json({ error: "共有トークンが指定されていません" });
@@ -197,7 +233,7 @@ export default async function handler(req, res) {
     // -------------------------------------------------------------
     // 共有シークレットは、URLではなくリクエスト本文（POST）で渡す
     // （URLはアクセスログ等に残りやすいため）。応答の形式は従来と同じ。
-    const gasPromise = fetch(GAS_URL, {
+    const gasPromise = timedFetch_("A:案件共有GAS(getCaseData)", GAS_URL, {
       method: "POST",
       headers: { "Content-Type": "text/plain" },
       body: JSON.stringify({ action: "getCaseData", secret: SHARE_API_SECRET, token: String(token) }),
@@ -215,12 +251,13 @@ export default async function handler(req, res) {
     } else {
       verifiedLineUserId = await verifyLineIdToken(String(lineIdToken), LINE_LOGIN_CHANNEL_ID);
     }
+    logTiming_("IDトークン検証 完了（開始からの累計）", t0, isGoogleAuth ? "Google" : "LINE");
 
     // -------------------------------------------------------------
     // ③ホワイトリスト照合（メインアプリGAS）
     // shareSecret：メインアプリGASが「案件共有アプリからの呼び出し」か確認するための値
     // -------------------------------------------------------------
-    const authRes = await fetch(MAIN_APP_GAS_URL, {
+    const authRes = await timedFetch_("B:メインアプリGAS(ホワイトリスト照合)", MAIN_APP_GAS_URL, {
       method: "POST",
       headers: { "Content-Type": "text/plain" },
       body: JSON.stringify({
@@ -232,6 +269,7 @@ export default async function handler(req, res) {
     });
 
     const authResponseText = await authRes.text();
+    logTiming_("B 本文取得まで完了（開始からの累計）", t0);
     let authData;
     try {
       authData = JSON.parse(authResponseText);
@@ -264,6 +302,7 @@ export default async function handler(req, res) {
     // -------------------------------------------------------------
     const gasRes = await gasPromise;
     const responseText = await gasRes.text();
+    logTiming_("A 本文取得まで完了（開始からの累計）", t0);
 
     let data;
     try {
@@ -304,10 +343,18 @@ export default async function handler(req, res) {
       caseNo: data.caseNo || ""
     });
 
+    logTiming_("全体完了（成功）", t0);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     return res.status(200).json(data);
 
   } catch (error) {
+    logTiming_("エラー終了（開始からの累計）", t0, `${error.name}`);
+
+    // 【診断用】GAS呼び出しが20秒を超えた場合。どのGASかは、直前の[診断]ログで分かる
+    if (error.name === "TimeoutError" || error.name === "AbortError") {
+      return res.status(504).json({ error: "サーバー側の処理に時間がかかりました。しばらくしてから、もう一度お試しください。" });
+    }
+
     // IDトークン検証のエラー（401/502）は、ステータス付きでそのまま返す
     if (error.status) {
       return res.status(error.status).json({ error: error.message });
